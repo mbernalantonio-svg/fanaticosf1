@@ -1,38 +1,46 @@
 """
-sync_pythonanywhere.py - Envia o bolao.db atualizado para o PythonAnywhere
-Garante que o backend consumido pelo frontend na Vercel reflita 100% dos dados calculados.
+sync_pythonanywhere.py - Aciona o recalculo no PythonAnywhere via API.
+NAO substitui o banco — apenas aciona o recalculo remoto.
+O banco do PythonAnywhere e gerenciado localmente por ele mesmo.
 """
 
 import os
 import requests
 
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-DB_PATH = os.path.join(BASE_DIR, "bolao.db")
+API_URL = os.environ.get("API_URL", "https://mbernalantonio.pythonanywhere.com")
+API_KEY = os.environ.get("API_KEY", "f1bolao2027secretkey")
 
-API_URL = "https://mbernalantonio.pythonanywhere.com/api/sync/db"
-API_KEY = "f1bolao2027secretkey"
-
-def sincronizar_banco():
-    if not os.path.exists(DB_PATH):
-        print(f"❌ Arquivo {DB_PATH} nao encontrado para sincronizacao.")
-        return False
-
-    print(f"🚀 Enviando {DB_PATH} para o PythonAnywhere ({API_URL})...")
-    headers = {"X-API-Key": API_KEY}
-
-    with open(DB_PATH, "rb") as f:
-        files = {"file": ("bolao.db", f, "application/octet-stream")}
-        try:
-            resp = requests.post(API_URL, headers=headers, files=files, timeout=30)
-            if resp.status_code == 200:
-                print(f"  ✅ Sucesso: {resp.json().get('mensagem')}")
+def acionar_recalculo():
+    print(f"🔄 Acionando recálculo no PythonAnywhere ({API_URL})...")
+    headers = {
+        "X-API-Key": API_KEY,
+        "Content-Type": "application/json"
+    }
+    try:
+        resp = requests.post(
+            f"{API_URL}/api/admin/recalcular",
+            headers=headers,
+            json={"temporada_id": 1},
+            timeout=120
+        )
+        if resp.status_code == 200:
+            data = resp.json()
+            if data.get("sucesso"):
+                print(f"  ✅ Sucesso: {data.get('mensagem', 'Recalculo concluido')}")
                 return True
             else:
-                print(f"  ❌ Falha no envio: {resp.status_code} - {resp.text}")
+                print(f"  ❌ Falha: {data.get('erro', 'Erro desconhecido')}")
                 return False
-        except Exception as e:
-            print(f"  ❌ Erro de conexao: {e}")
+        else:
+            print(f"  ❌ HTTP {resp.status_code}: {resp.text[:200]}")
             return False
+    except Exception as e:
+        print(f"  ❌ Erro de conexao: {e}")
+        return False
 
 if __name__ == "__main__":
-    sincronizar_banco()
+    ok = acionar_recalculo()
+    if not ok:
+        print("❌ Recalculo falhou. Verifique os logs do PythonAnywhere.")
+        exit(1)
+    print("✅ Recalculo concluido com sucesso!")
