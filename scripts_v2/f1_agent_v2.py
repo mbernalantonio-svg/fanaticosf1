@@ -2,10 +2,10 @@
 f1_agent_v2.py — Coleta resultados F1 e sincroniza com PythonAnywhere
 Roda no GitHub Actions (sem restricao de proxy).
 Fontes:
-  - Jolpi.ca (Ergast): corrida, grid, volta rapida, standings
+  - Jolpi.ca (Ergast): corrida, grid, volta rapida, standings, calendario
   - F1.com scraping: piloto do dia
 Destino:
-  - API do PythonAnywhere via /api/sync/resultado e /api/sync/standings
+  - API do PythonAnywhere via /api/sync/resultado, /api/sync/standings e /api/sync/sessoes
 """
 
 import os
@@ -14,11 +14,11 @@ import sys
 import unicodedata
 import requests
 from bs4 import BeautifulSoup
-from datetime import datetime
+from datetime import datetime, timezone, timedelta
 
 # ── Configuracao ──────────────────────────────────────────────────────────────
-API_URL  = os.environ.get("API_URL",  "https://mbernalantonio.pythonanywhere.com")
-API_KEY  = os.environ.get("API_KEY",  "f1bolao2027secretkey")
+API_URL   = os.environ.get("API_URL",  "https://mbernalantonio.pythonanywhere.com")
+API_KEY   = os.environ.get("API_KEY",  "f1bolao2027secretkey")
 TEMPORADA = 2026
 
 HEADERS_SCRAPING = {
@@ -91,6 +91,33 @@ EQUIPES_NORM = {
     "sauber":            "Sauber",
 }
 
+MAPA_ETAPAS = {
+    "australian":    "Australia",
+    "chinese":       "China",
+    "japanese":      "Japao",
+    "miami":         "Miami",
+    "canadian":      "Canada",
+    "monaco":        "Monaco",
+    "barcelona":     "Barcelona",
+    "spanish":       "Espanha",
+    "austrian":      "Austria",
+    "british":       "Inglaterra",
+    "belgian":       "Belgica",
+    "hungarian":     "Hungria",
+    "dutch":         "Holanda",
+    "italian":       "Italia",
+    "azerbaijan":    "Azerbaijao",
+    "bahrain":       "Bahrein",
+    "singapore":     "Singapura",
+    "united states": "Estados Unidos",
+    "mexico city":   "Mexico",
+    "são paulo":     "Brasil",
+    "sao paulo":     "Brasil",
+    "las vegas":     "Las Vegas",
+    "qatar":         "Catar",
+    "abu dhabi":     "Abu Dhabi",
+}
+
 def normalizar(texto):
     if not texto: return ""
     t = str(texto).lower().strip()
@@ -115,12 +142,18 @@ def formatar_equipe(equipe):
     return " ".join(p.capitalize() for p in norm.split())
 
 def limpar_piloto_scraping(raw):
-    """Remove sigla FIA (VER, HAM) e textos de UI (Chevron Dropdown)."""
     t = re.sub(r'\s+', ' ', str(raw)).strip()
     t = re.sub(r'\s+[A-Z]{3}$', '', t).strip()
     if not t or 'chevron' in t.lower() or 'dropdown' in t.lower() or len(t) < 4:
         return ""
     return formatar_piloto(t)
+
+def normalizar_etapa(race_name):
+    nome_lower = race_name.lower()
+    for key, val in MAPA_ETAPAS.items():
+        if key in nome_lower:
+            return val
+    return race_name
 
 # ── Ergast / Jolpi.ca ─────────────────────────────────────────────────────────
 
@@ -135,7 +168,6 @@ def ergast_get(endpoint):
         return None
 
 def get_ultima_corrida():
-    """Retorna a corrida mais recente disponivel no Ergast."""
     data = ergast_get(f"{TEMPORADA}/results/1")
     if not data:
         return None
@@ -185,7 +217,6 @@ def get_starting_grid(round_num):
     return grid
 
 def get_zebra(round_num, campeao_anterior="Lando Norris"):
-    """Lider do campeonato ANTES da corrida (standings round anterior)."""
     round_ant = round_num - 1
     if round_ant == 0:
         return campeao_anterior
@@ -199,10 +230,8 @@ def get_zebra(round_num, campeao_anterior="Lando Norris"):
     return formatar_piloto(f"{lider['givenName']} {lider['familyName']}")
 
 def get_standings():
-    """Standings atuais de pilotos e construtores."""
     pilotos = []
     construtores = []
-
     data_p = ergast_get(f"{TEMPORADA}/driverStandings")
     if data_p:
         lists = data_p["MRData"]["StandingsTable"]["StandingsLists"]
@@ -216,7 +245,6 @@ def get_standings():
                     "equipe": formatar_equipe(eq),
                     "pts":    float(s["points"])
                 })
-
     data_c = ergast_get(f"{TEMPORADA}/constructorStandings")
     if data_c:
         lists = data_c["MRData"]["StandingsTable"]["StandingsLists"]
@@ -227,16 +255,91 @@ def get_standings():
                     "equipe": formatar_equipe(s["Constructor"]["name"]),
                     "pts":    float(s["points"])
                 })
-
     return pilotos, construtores
+
+def get_calendario_futuro():
+    """
+    Busca o calendario completo da temporada no Ergast e retorna
+    as sessoes futuras com horarios oficiais convertidos para BRT.
+    """
+    print("📅 Buscando calendário oficial via Ergast...")
+    data = ergast_get(f"{TEMPORADA}")
+    if not data:
+        return []
+
+    races = data["MRData"]["RaceTable"]["Races"]
+    TZ_UTC = timezone.utc
+    TZ_BRT = timezone(timedelta(hours=-3))
+
+    def utc_para_brt(data_str, hora_str):
+        try:
+            if not hora_str:
+                hora_str = "12:00:00Z"
+            dt_str = f"{data_str}T{hora_str.rstrip('Z')}+00:00"
+            dt_utc = datetime.fromisoformat(dt_str)
+            dt_brt = dt_utc.astimezone(TZ_BRT)
+            return dt_brt.strftime("%Y-%m-%d %H:%M:%S")
+        except Exception as e:
+            print(f"  ⚠️ Erro ao converter horário: {e}")
+            return f"{data_str} 12:00:00"
+
+    agora_utc = datetime.now(TZ_UTC)
+    sessoes = []
+
+    for race in races:
+        race_name  = race.get("raceName", "")
+        etapa_nome = normalizar_etapa(race_name)
+        race_date  = race.get("date", "")
+        race_time  = race.get("time", "")
+
+        # Verifica se a corrida ainda nao ocorreu
+        try:
+            dt_corrida = datetime.fromisoformat(
+                f"{race_date}T{race_time.rstrip('Z')}+00:00"
+            )
+            if dt_corrida < agora_utc:
+                continue
+        except Exception:
+            pass
+
+        # Classificacao
+        quali = race.get("Qualifying", {})
+        if quali.get("date"):
+            sessoes.append({
+                "etapa":  etapa_nome,
+                "sessao": "classificacao",
+                "inicio": utc_para_brt(quali["date"], quali.get("time", ""))
+            })
+
+        # Corrida
+        if race_date:
+            sessoes.append({
+                "etapa":  etapa_nome,
+                "sessao": "corrida",
+                "inicio": utc_para_brt(race_date, race_time)
+            })
+
+    print(f"  ✅ {len(sessoes)} sessoes futuras encontradas")
+    return sessoes
+
+def sincronizar_sessoes(sessoes):
+    if not sessoes:
+        print("  ⚠️ Nenhuma sessao para sincronizar")
+        return False
+    resp = api_post("/api/sync/sessoes", {"sessoes": sessoes})
+    if resp and resp.get("sucesso"):
+        print(f"  ✅ Sessoes sincronizadas: {resp.get('mensagem')}")
+        return True
+    else:
+        erro = resp.get("erro") if resp else "sem resposta"
+        print(f"  ⚠️ Falha ao sincronizar sessoes: {erro}")
+        return False
 
 # ── Scraping F1.com — Piloto do Dia ──────────────────────────────────────────
 
 def get_piloto_do_dia(etapa_nome):
-    """Coleta o Piloto do Dia via scraping do F1.com."""
     print("🕷️ Coletando Piloto do Dia via F1.com...")
     url = f"https://www.formula1.com/en/results/{TEMPORADA}/awards/driver-of-the-day"
-
     MAPA_GP = {
         "australia": "australia", "china": "china", "japao": "japan",
         "bahrein": "bahrain", "miami": "miami", "monaco": "monaco",
@@ -249,7 +352,6 @@ def get_piloto_do_dia(etapa_nome):
         "catar": "qatar", "abu dhabi": "abu dhabi"
     }
     termo = MAPA_GP.get(normalizar(etapa_nome), normalizar(etapa_nome))
-
     try:
         r = requests.get(url, headers=HEADERS_SCRAPING, timeout=15)
         if r.status_code != 200:
@@ -258,16 +360,13 @@ def get_piloto_do_dia(etapa_nome):
         soup = BeautifulSoup(r.text, "html.parser")
         tabela = soup.find("table")
         if not tabela:
-            print("  ⚠️ Tabela de PD não encontrada")
             return ""
-
         ultimo = None
         for tr in tabela.find_all("tr")[1:]:
             cols = [td.get_text(separator=" ", strip=True) for td in tr.find_all("td")]
             if len(cols) < 2:
                 continue
             gp_texto = normalizar(cols[0])
-            # Tenta cols[1], depois cols[2] se disponivel
             piloto = limpar_piloto_scraping(cols[1])
             if not piloto and len(cols) >= 3:
                 piloto = limpar_piloto_scraping(cols[2])
@@ -277,11 +376,9 @@ def get_piloto_do_dia(etapa_nome):
             if termo and termo in gp_texto:
                 print(f"  ✅ PD encontrado: {piloto} ({etapa_nome})")
                 return piloto
-
         if ultimo:
             print(f"  ✅ PD (ultima corrida): {ultimo}")
             return ultimo
-
     except Exception as e:
         print(f"  ⚠️ Erro no scraping do PD: {e}")
     return ""
@@ -302,18 +399,16 @@ def api_post(endpoint, payload):
         return None
 
 def sincronizar_resultado(etapa_nome, tipo, piloto):
-    """Envia um resultado para o PythonAnywhere."""
     resp = api_post("/api/sync/resultado", {
-        "etapa":    etapa_nome,
-        "tipo":     tipo,
-        "piloto":   piloto,
-        "fonte":    "ergast",
+        "etapa":     etapa_nome,
+        "tipo":      tipo,
+        "piloto":    piloto,
+        "fonte":     "ergast",
         "temporada": TEMPORADA
     })
     return resp and resp.get("sucesso")
 
 def sincronizar_standings(pilotos, construtores, round_num):
-    """Envia standings para o PythonAnywhere."""
     resp = api_post("/api/sync/standings", {
         "round":        round_num,
         "temporada":    TEMPORADA,
@@ -323,7 +418,6 @@ def sincronizar_standings(pilotos, construtores, round_num):
     return resp and resp.get("sucesso")
 
 def verificar_ja_atualizado(etapa_nome):
-    """Verifica se a etapa ja tem resultado no PythonAnywhere."""
     try:
         r = requests.get(
             f"{API_URL}/api/etapa_detalhe/{requests.utils.quote(etapa_nome)}",
@@ -338,41 +432,6 @@ def verificar_ja_atualizado(etapa_nome):
         pass
     return False
 
-# ── Normalizacao de nome de etapa ─────────────────────────────────────────────
-
-def normalizar_etapa(race_name):
-    MAPA = {
-        "australian":    "Australia",
-        "chinese":       "China",
-        "japanese":      "Japao",
-        "miami":         "Miami",
-        "canadian":      "Canada",
-        "monaco":        "Monaco",
-        "barcelona":     "Barcelona",
-        "spanish":       "Espanha",
-        "austrian":      "Austria",
-        "british":       "Inglaterra",
-        "belgian":       "Belgica",
-        "hungarian":     "Hungria",
-        "dutch":         "Holanda",
-        "italian":       "Italia",
-        "azerbaijan":    "Azerbaijao",
-        "bahrain":       "Bahrein",
-        "singapore":     "Singapura",
-        "united states": "Estados Unidos",
-        "mexico city":   "Mexico",
-        "são paulo":     "Brasil",
-        "sao paulo":     "Brasil",
-        "las vegas":     "Las Vegas",
-        "qatar":         "Catar",
-        "abu dhabi":     "Abu Dhabi",
-    }
-    nome_lower = race_name.lower()
-    for key, val in MAPA.items():
-        if key in nome_lower:
-            return val
-    return race_name
-
 # ── Main ──────────────────────────────────────────────────────────────────────
 
 def run():
@@ -381,8 +440,14 @@ def run():
     print(f"  Iniciado: {datetime.now().strftime('%d/%m/%Y %H:%M:%S')}")
     print("="*60 + "\n")
 
-    forcar      = os.environ.get("FORCAR", "false").lower() == "true"
+    forcar       = os.environ.get("FORCAR", "false").lower() == "true"
     etapa_manual = os.environ.get("ETAPA_MANUAL", "").strip()
+
+    # 0. Atualiza horarios das sessoes futuras via Ergast
+    print("📅 Atualizando horários das sessões futuras...")
+    sessoes_futuras = get_calendario_futuro()
+    sincronizar_sessoes(sessoes_futuras)
+    print()
 
     # 1. Descobre a ultima corrida
     print("🔍 Buscando ultima corrida no Ergast...")
@@ -396,7 +461,7 @@ def run():
     etapa_nome = etapa_manual if etapa_manual else normalizar_etapa(race_name)
     print(f"  ✅ Ultima corrida: {race_name} → {etapa_nome} (Round {round_num})")
 
-    # 2. Verifica se ja foi atualizado (a menos que forcado)
+    # 2. Verifica se ja foi atualizado
     if not forcar and verificar_ja_atualizado(etapa_nome):
         print(f"\n  ℹ️ {etapa_nome} ja tem resultado no banco.")
         print("  Use 'Forçar atualização = true' para sobrescrever.")
@@ -416,11 +481,8 @@ def run():
     print(f"  PD:             {pd}")
     print(f"  Zebra:          {zebra}")
 
-    # 4. Sincroniza resultados com PythonAnywhere
+    # 4. Sincroniza resultados
     print("\n🌐 Sincronizando resultados com PythonAnywhere...")
-    enviados = 0
-    erros    = 0
-
     todos_resultados = {}
     todos_resultados.update(corrida)
     todos_resultados.update(grid)
@@ -428,6 +490,8 @@ def run():
     if pd:    todos_resultados["pd"]    = pd
     if zebra: todos_resultados["zebra"] = zebra
 
+    enviados = 0
+    erros    = 0
     for tipo, piloto in todos_resultados.items():
         ok = sincronizar_resultado(etapa_nome, tipo, piloto)
         if ok:
@@ -435,7 +499,6 @@ def run():
         else:
             print(f"  ⚠️ Falha ao sincronizar {tipo}: {piloto}")
             erros += 1
-
     print(f"  ✅ {enviados} resultados sincronizados | ❌ {erros} erros")
 
     # 5. Sincroniza standings
