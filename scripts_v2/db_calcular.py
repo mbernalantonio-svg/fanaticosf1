@@ -170,7 +170,7 @@ def calcular_tudo(temporada_id=1, verbose=True):
                 pts_zebra = PONTOS["zebra"] * mult
 
             # Penalidades (tambem multiplicadas)
-            if penalidades.get("treino") == 1:
+            if penalidades.get("treino") == 1 or penalidades.get("classificacao") == 1:
                 pts_penalidade += PONTOS["bp_treino"] * mult
             if penalidades.get("corrida") == 1:
                 pts_penalidade += PONTOS["bp_corrida"] * mult
