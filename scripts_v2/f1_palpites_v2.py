@@ -6,6 +6,8 @@ Compativel com Windows e Linux (GitHub Actions):
   - Mapeia etapa_id e participante_id/nome no banco
   - Normalizacao canonica de pilotos para garantir pontuacao exata
   - Envia para a API externa caso configurada
+  - USA /api/sync/palpite_forms para preservar palpites enviados via PWA
+  - Envia dt_envio original do Sheets para verificacao de penalidades
 """
 
 import os
@@ -16,7 +18,7 @@ import requests
 import openpyxl
 from datetime import datetime, timedelta
 
-# ── Configuracao e Caminhos Portateis ──────────────────────────────────────────
+# ── Configuracao e Caminhos Portateis ────────────────────────────────────────
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DB_PATH = os.path.join(BASE_DIR, "bolao.db")
 PALPITES_LOCAL = os.path.join(BASE_DIR, "palpites_f1_v2.xlsx")
@@ -157,7 +159,7 @@ HEADERS_API = {
     "X-API-Key": API_KEY
 }
 
-# ── Helpers ────────────────────────────────────────────────────────────────────
+# ── Helpers ───────────────────────────────────────────────────────────────────
 
 def normalizar(texto):
     if not texto: return ""
@@ -303,17 +305,15 @@ def ler_respostas():
 
     return temp
 
-# ── Gravacao Direta no SQLite bolao.db ─────────────────────────────────────────
+# ── Gravacao Direta no SQLite bolao.db ────────────────────────────────────────
 
 def gravar_palpites_no_banco(palpites_dict):
     conn = conectar_banco()
     cursor = conn.cursor()
 
-    # Mapeia etapas por nome e id
     cursor.execute("SELECT id, nome FROM etapas")
     etapas_db = {normalizar(row[1]): row[0] for row in cursor.fetchall()}
 
-    # Mapeia participantes caso haja tabela 'participantes'
     participantes_db = {}
     try:
         cursor.execute("SELECT id, nome FROM participantes")
@@ -332,25 +332,28 @@ def gravar_palpites_no_banco(palpites_dict):
         if not etapa_id: continue
 
         part_ref = participantes_db.get(normalizar(part_nome), part_nome) if usa_part_id else part_nome
+        dt_str = dt.strftime("%Y-%m-%d %H:%M:%S") if dt else None
 
         for tipo, piloto in palpites.items():
             if not piloto: continue
 
             if usa_part_id:
                 cursor.execute(
-                    "SELECT id FROM palpites WHERE etapa_id = ? AND participante_id = ? AND tipo = ?",
+                    "SELECT id, fonte FROM palpites WHERE etapa_id = ? AND participante_id = ? AND tipo = ?",
                     (etapa_id, part_ref, tipo)
                 )
                 row = cursor.fetchone()
                 if row:
+                    if row[1] == "api":
+                        continue  # Nao sobrescreve palpites do PWA
                     cursor.execute(
-                        "UPDATE palpites SET piloto = ? WHERE etapa_id = ? AND participante_id = ? AND tipo = ?",
-                        (piloto, etapa_id, part_ref, tipo)
+                        "UPDATE palpites SET piloto = ?, dt_envio = ?, fonte = 'forms' WHERE etapa_id = ? AND participante_id = ? AND tipo = ?",
+                        (piloto, dt_str, etapa_id, part_ref, tipo)
                     )
                 else:
                     cursor.execute(
-                        "INSERT INTO palpites (etapa_id, participante_id, tipo, piloto) VALUES (?, ?, ?, ?)",
-                        (etapa_id, part_ref, tipo, piloto)
+                        "INSERT INTO palpites (etapa_id, participante_id, tipo, piloto, dt_envio, fonte) VALUES (?, ?, ?, ?, ?, 'forms')",
+                        (etapa_id, part_ref, tipo, piloto, dt_str)
                     )
             else:
                 cursor.execute(
@@ -360,13 +363,13 @@ def gravar_palpites_no_banco(palpites_dict):
                 row = cursor.fetchone()
                 if row:
                     cursor.execute(
-                        "UPDATE palpites SET piloto = ? WHERE etapa_id = ? AND participante = ? AND tipo = ?",
-                        (piloto, etapa_id, part_ref, tipo)
+                        "UPDATE palpites SET piloto = ?, dt_envio = ? WHERE etapa_id = ? AND participante = ? AND tipo = ?",
+                        (piloto, dt_str, etapa_id, part_ref, tipo)
                     )
                 else:
                     cursor.execute(
-                        "INSERT INTO palpites (etapa_id, participante, tipo, piloto) VALUES (?, ?, ?, ?)",
-                        (etapa_id, part_ref, tipo, piloto)
+                        "INSERT INTO palpites (etapa_id, participante, tipo, piloto, dt_envio) VALUES (?, ?, ?, ?, ?)",
+                        (etapa_id, part_ref, tipo, piloto, dt_str)
                     )
             total_gravados += 1
 
@@ -386,10 +389,11 @@ def run():
     palpites_dict = ler_respostas()
     print(f"  ✅ {len(palpites_dict)} palpites validos lidos")
 
-    # 1. Grava diretamente no bolao.db local (Garante paridade no GitHub Actions)
+    # 1. Grava diretamente no bolao.db local (preserva dt_envio original do Sheets)
     gravar_palpites_no_banco(palpites_dict)
 
-    # 2. Envia para a API externa (se disponivel)
+    # 2. Envia para a API externa usando /api/sync/palpite_forms
+    # Inclui dt_envio original para verificacao de penalidades
     enviados_api = 0
     for (etapa_nome, part_nome, sessao), (dt, palpites) in palpites_dict.items():
         palpites_validos = {k: v for k, v in palpites.items() if v}
@@ -400,8 +404,10 @@ def run():
             "etapa":        etapa_nome,
             "sessao":       sessao,
             "palpites":     palpites_validos,
+            "dt_envio":     dt.strftime("%Y-%m-%d %H:%M:%S") if dt else None,
         }
-        resp = api_post("/api/palpite", payload)
+        # USA /api/sync/palpite_forms — nao sobrescreve palpites fonte=api (PWA)
+        resp = api_post("/api/sync/palpite_forms", payload)
         if resp and resp.get("sucesso"):
             enviados_api += 1
 
