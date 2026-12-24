@@ -1493,13 +1493,18 @@ async function renderRanking() {
     try {
         const d = await apiFetch("/api/ranking");
         rankingCache = d;
+        const rankingFinal = d.capsula_incluida === true;
+        const etapasApuradas = d.n_etapas ?? (d.etapas ?? []).length;
+        const contadorEtapas = d.total_etapas == null
+            ? etapasApuradas : `${etapasApuradas}/${d.total_etapas}`;
         document.getElementById("header-atualizado").textContent = d.atualizado || "";
 
         const medalhas = {1:"🥇",2:"🥈",3:"🥉"};
         const rows = (d.ranking || []).map((nome, i) => {
             const pos  = i + 1;
             const info = d.dados?.[nome] || {};
-            const pts  = Math.round(info.total_com_descarte ?? info.total ?? 0);
+            const pts  = Math.round((rankingFinal ? info.total_final : null)
+                ?? info.total_com_descarte ?? info.total ?? 0);
             const desc = info.descarte;
             const descBadge = desc ? `<span class="descarte-badge">↓${Math.round(desc[1])}pt</span>` : "";
             const m = medalhas[pos] || pos;
@@ -1540,11 +1545,11 @@ async function renderRanking() {
 
         document.getElementById("tab-ranking").innerHTML = `
             <div class="info-bar">
-                <div><strong>${d.n_etapas || (d.etapas||[]).length}/24</strong> etapas • Última: <strong>${d.ultima||"--"}</strong></div>
+                <div><strong>${contadorEtapas}</strong> etapas • Última: <strong>${d.ultima || etapas[etapas.length - 1] || "--"}</strong></div>
                 <div>${d.todas_disp ? '<span class="badge badge-green">Descarte aplicado</span>' : '<span class="badge badge-gray">Descarte no final</span>'}</div>
             </div>
             <div class="card">
-                <div class="card-title">🏆 Ranking Atual</div>
+                <div class="card-title">🏆 ${rankingFinal ? "Ranking Final" : "Ranking Atual"}</div>
                 ${rows || '<div style="color:var(--muted);text-align:center;padding:14px;">Nenhum participante pontuou ainda</div>'}
             </div>
             <div class="card">
@@ -1777,7 +1782,17 @@ function renderRegulamento() {
 async function renderCapsula() {
     loading("tab-capsula");
     try {
-        const d = await apiFetch("/api/capsula");
+        const [d, fechamento] = await Promise.all([
+            apiFetch("/api/capsula"),
+            apiFetch("/api/ranking").catch(() => null)
+        ]);
+        const avisoCapsula = fechamento?.capsula_incluida === true
+            ? "✅ Resultado final — pontuação incluída no ranking da temporada."
+            : fechamento?.todas_disp === true
+                ? "⚠️ Temporada encerrada — fechamento da Cápsula pendente."
+                : fechamento?.todas_disp === false
+                    ? "⚠️ Resultado parcial — pontuação definitiva ao final da temporada."
+                    : "Não foi possível confirmar o fechamento da Cápsula.";
         const pts = d.pontuacao || {};
         const rankCap = Object.entries(pts).sort((a,b) => (b[1].pts_total||0) - (a[1].pts_total||0));
         const rankRows = rankCap.map(([nome, p], i) => `
@@ -1788,7 +1803,7 @@ async function renderCapsula() {
             </div>`).join("");
 
         document.getElementById("tab-capsula").innerHTML = `
-            <div class="nota">⚠️ Resultado parcial — pontuação definitiva ao final da temporada.</div>
+            <div class="nota">${avisoCapsula}</div>
             <div class="card">
                 <div class="card-title">⏳ Pontuação — Cápsula do Tempo</div>
                 ${rankRows || '<div style="color:var(--muted);text-align:center;padding:14px;">Palpites em apuração</div>'}
