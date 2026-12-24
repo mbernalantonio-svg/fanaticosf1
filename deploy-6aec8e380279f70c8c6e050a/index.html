@@ -1279,6 +1279,9 @@ function prevSlide() {
 
 // ── PALPITES ──────────────────────────────────────────────────────────────────
 async function renderPalpites() {
+    etapasAbertas = [];
+    window._etapaSel = null;
+    window._sessaoSel = null;
     loading("tab-palpites");
     try {
         const [resEtapas, resPilotos] = await Promise.allSettled([
@@ -1289,29 +1292,15 @@ async function renderPalpites() {
         const rEtapas = resEtapas.status === "fulfilled" ? resEtapas.value : { etapas_abertas: [] };
         const rPilotos = resPilotos.status === "fulfilled" ? resPilotos.value : { pilotos: [] };
 
-        etapasAbertas = (rEtapas.etapas_abertas && rEtapas.etapas_abertas.length) ? rEtapas.etapas_abertas : [
-            {
-                "etapa": "Las Vegas",
-                "sessoes": [
-                    {"sessao": "classificacao", "label": "Classificação", "inicio": "2026-11-21 01:00:00"},
-                    {"sessao": "corrida", "label": "Corrida Oficial", "inicio": "2026-11-22 01:00:00"}
-                ]
-            },
-            {
-                "etapa": "Catar",
-                "sessoes": [
-                    {"sessao": "classificacao", "label": "Classificação", "inicio": "2026-11-28 15:00:00"},
-                    {"sessao": "corrida", "label": "Corrida Oficial", "inicio": "2026-11-29 13:00:00"}
-                ]
-            },
-            {
-                "etapa": "Abu Dhabi",
-                "sessoes": [
-                    {"sessao": "classificacao", "label": "Classificação", "inicio": "2026-12-05 11:00:00"},
-                    {"sessao": "corrida", "label": "Corrida Oficial", "inicio": "2026-12-06 10:00:00"}
-                ]
-            }
-        ];
+        if (resEtapas.status !== "fulfilled" || !Array.isArray(rEtapas?.etapas_abertas)) {
+            throw new Error("Sessões indisponíveis");
+        }
+        etapasAbertas = sessoesAbertasDosDados(rEtapas);
+        if (!etapasAbertas.length) {
+            document.getElementById("tab-palpites").innerHTML =
+                '<div class="card">Nenhuma sessão aberta para palpites</div>';
+            return;
+        }
 
         pilotos = rPilotos.pilotos && rPilotos.pilotos.length ? rPilotos.pilotos : [
             "Alexander Albon", "Carlos Sainz", "Charles Leclerc", "Esteban Ocon",
@@ -1341,19 +1330,43 @@ async function renderPalpites() {
     } catch(e) {
         document.getElementById("tab-palpites").innerHTML =
             `<div class="card" style="text-align:center;padding:30px;color:var(--senna-yellow);">
-                ❌ Erro ao conectar<br>
+                ❌ Não foi possível consultar as sessões<br>
                 <button class="btn btn-gray" style="margin-top:14px;width:auto;padding:8px 20px;" onclick="renderPalpites()">Tentar novamente</button>
             </div>`;
     }
 }
 
+function sessaoAindaAberta(s, agora = Date.now()) {
+    const horario = s?.inicio || s?.corte;
+    if (typeof horario !== "string" || !horario.trim()) return false;
+    const limite = inicioSessao(s).getTime();
+    return Number.isFinite(limite) && agora < limite;
+}
+
+function sessoesAbertasDosDados(dados) {
+    const agora = Date.now();
+    return dados.etapas_abertas
+        .filter(e => e && typeof e.etapa === "string" && Array.isArray(e.sessoes))
+        .map(e => ({ ...e, sessoes: e.sessoes.filter(s =>
+            (s?.sessao === "classificacao" || s?.sessao === "corrida") && sessaoAindaAberta(s, agora)
+        ) }))
+        .filter(e => e.sessoes.length);
+}
+
 function onSessaoChange(val) {
+    window._etapaSel = null;
+    window._sessaoSel = null;
     const body = document.getElementById("form-body");
+    if (!body) return;
     if (!val) { body.innerHTML = ""; return; }
     const [etapa, sessao] = val.split("|");
-    window._etapaSel  = etapa;
-    window._sessaoSel = sessao;
     const s = sessaoSel(etapa, sessao);
+    if (!sessaoAindaAberta(s)) {
+        body.textContent = "Prazo encerrado para esta sessão.";
+        return;
+    }
+    window._etapaSel = etapa;
+    window._sessaoSel = sessao;
 
     let aviso = (s && s.inicio) ? `<div class="nota">⏱️ Palpites até ${horaLimite(s)} (horário de Brasília)</div>` : "";
 
@@ -1463,6 +1476,16 @@ async function enviarPalpites() {
     btn.disabled = true; btn.textContent = "ENVIANDO...";
 
     try {
+        const agenda = await apiFetch("/api/etapas_abertas", { cache: "no-store" });
+        if (!Array.isArray(agenda?.etapas_abertas)) throw new Error("Sessões indisponíveis");
+        if (window._etapaSel !== etapa || window._sessaoSel !== sessao || !btn.isConnected) return;
+        const abertas = sessoesAbertasDosDados(agenda);
+        if (!abertas.some(e => e.etapa === etapa && e.sessoes.some(s => s.sessao === sessao))) {
+            showToast("Prazo encerrado ou sessão indisponível.", true);
+            await renderPalpites();
+            return;
+        }
+
         const resp = await fetch("/api/palpite", {
             method: "POST",
             headers: { "Content-Type": "application/json", "X-API-Key": API_KEY },
